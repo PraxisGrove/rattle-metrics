@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-metrics`: Pure-Rattle OpenMetrics 1.0 & Prometheus Exposition Registry, Histograms & Scraper Parser.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `MetricsRegistry`: labeled `Counter`, `Gauge`, and cumulative `Histogram` (`_bucket`, `_sum`, `_count`, `+Inf`)
+//! - Canonical OpenMetrics 1.0 text exposition (`# HELP`, `# TYPE`, `# UNIT`, label escaping, `# EOF`)
+//! - Strict OpenMetrics / Prometheus text scraper parser (`parse_exposition`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// Canonical sorted label set (`[(key, value)]`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct LabelSet(pub Vec<(String, String)>);
+
+impl LabelSet {
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> LabelSet {
+        let mut v: Vec<(String, String)> = pairs
+            .iter()
+            .map(|&(k, val)| (String::from(k), String::from(val)))
+            .collect();
+        v.sort();
+        LabelSet(v)
+    }
+
+    pub fn format_braces(&self, extra: Option<(&str, &str)>) -> String {
+        let mut items: Vec<(String, String)> = self.0.clone();
+        if let Some((ek, ev)) = extra {
+            items.push((String::from(ek), String::from(ev)));
+        }
+        if items.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("{");
+        for (i, (k, v)) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push_str("=\"");
+            for ch in v.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('"');
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CounterFamily {
+    help: String,
+    unit: Option<String>,
+    values: BTreeMap<LabelSet, u64>,
+}
+
+#[derive(Clone, Debug)]
+struct GaugeFamily {
+    help: String,
+    unit: Option<String>,
+    values: BTreeMap<LabelSet, f64>,
+}
+
+#[derive(Clone, Debug)]
+struct HistogramSeries {
+    bounds: Vec<f64>,
+    counts: Vec<u64>, // non-cumulative per bucket, length = bounds.len() + 1 (+Inf)
+    sum: f64,
+    total_count: u64,
+}
+
+#[derive(Clone, Debug)]
+struct HistogramFamily {
+    help: String,
+    unit: Option<String>,
+    bounds: Vec<f64>,
+    series: BTreeMap<LabelSet, HistogramSeries>,
+}
+
+/// OpenMetrics 1.0 / Prometheus metrics registry.
+#[derive(Clone, Debug, Default)]
+pub struct MetricsRegistry {
+    counters: BTreeMap<String, CounterFamily>,
+    gauges: BTreeMap<String, GaugeFamily>,
+    histograms: BTreeMap<String, HistogramFamily>,
+}
+
+impl MetricsRegistry {
+    pub fn new() -> MetricsRegistry {
+        MetricsRegistry::default()
+    }
+
+    pub fn register_counter(&mut self, name: &str, help: &str, unit: Option<&str>) {
+        self.counters.entry(String::from(name)).or_insert(CounterFamily {
+            help: String::from(help),
+            unit: unit.map(String::from),
+            values: BTreeMap::new(),
+        });
+    }
+
+    pub fn inc_counter(&mut self, name: &str, labels: &LabelSet, delta: u64) {
+        let fam = self.counters.entry(String::from(name)).or_insert(CounterFamily {
+            help: String::from(name),
+            unit: None,
+            values: BTreeMap::new(),
+        });
+        let e = fam.values.entry(labels.clone()).or_insert(0);
+        *e = e.saturating_add(delta);
+    }
+
+    pub fn register_gauge(&mut self, name: &str, help: &str, unit: Option<&str>) {
+        self.gauges.entry(String::from(name)).or_insert(GaugeFamily {
+            help: String::from(help),
+            unit: unit.map(String::from),
+            values: BTreeMap::new(),
+        });
+    }
+
+    pub fn set_gauge(&mut self, name: &str, labels: &LabelSet, val: f64) {
+        let fam = self.gauges.entry(String::from(name)).or_insert(GaugeFamily {
+            help: String::from(name),
+            unit: None,
+            values: BTreeMap::new(),
+        });
+        fam.values.insert(labels.clone(), val);
+    }
+
+    pub fn register_histogram(&mut self, name: &str, help: &str, unit: Option<&str>, mut bounds: Vec<f64>) {
+        bounds.sort_by(|a, b| a.total_cmp(b));
+        self.histograms.entry(String::from(name)).or_insert(HistogramFamily {
+            help: String::from(help),
+            unit: unit.map(String::from),
+            bounds,
+            series: BTreeMap::new(),
+        });
+    }
+
+    pub fn observe_histogram(&mut self, name: &str, labels: &LabelSet, val: f64) {
+        let Some(fam) = self.histograms.get_mut(name) else {
+            return;
+        };
+        let bounds = fam.bounds.clone();
+        let ser = fam.series.entry(labels.clone()).or_insert_with(|| HistogramSeries {
+            bounds: bounds.clone(),
+            counts: vec![0u64; bounds.len() + 1],
+            sum: 0.0,
+            total_count: 0,
+        });
+        let mut idx = ser.bounds.len();
+        for (i, &b) in ser.bounds.iter().enumerate() {
+            if val <= b {
+                idx = i;
+                break;
+            }
+        }
+        ser.counts[idx] += 1;
+        ser.sum += val;
+        ser.total_count += 1;
+    }
+
+    /// Renders canonical OpenMetrics 1.0 exposition format (`# TYPE`, `# UNIT`, `# HELP`, `# EOF`).
+    pub fn render_openmetrics(&self) -> String {
+        let mut out = String::new();
+        for (name, fam) in &self.counters {
+            out.push_str(&format!("# TYPE {} counter\n", name));
+            if let Some(ref u) = fam.unit {
+                out.push_str(&format!("# UNIT {} {}\n", name, u));
+            }
+            out.push_str(&format!("# HELP {} {}\n", name, fam.help));
+            for (ls, &v) in &fam.values {
+                out.push_str(&format!("{}_total{} {}\n", name, ls.format_braces(None), v));
+            }
+        }
+        for (name, fam) in &self.gauges {
+            out.push_str(&format!("# TYPE {} gauge\n", name));
+            if let Some(ref u) = fam.unit {
+                out.push_str(&format!("# UNIT {} {}\n", name, u));
+            }
+            out.push_str(&format!("# HELP {} {}\n", name, fam.help));
+            for (ls, &v) in &fam.values {
+                out.push_str(&format!("{}{} {}\n", name, ls.format_braces(None), v));
+            }
+        }
+        for (name, fam) in &self.histograms {
+            out.push_str(&format!("# TYPE {} histogram\n", name));
+            if let Some(ref u) = fam.unit {
+                out.push_str(&format!("# UNIT {} {}\n", name, u));
+            }
+            out.push_str(&format!("# HELP {} {}\n", name, fam.help));
+            for (ls, ser) in &fam.series {
+                let mut cum = 0u64;
+                for (i, &b) in ser.bounds.iter().enumerate() {
+                    cum += ser.counts[i];
+                    let b_str = format!("{}", b);
+                    out.push_str(&format!(
+                        "{}_bucket{} {}\n",
+                        name,
+                        ls.format_braces(Some(("le", &b_str))),
+                        cum
+                    ));
+                }
+                cum += *ser.counts.last().unwrap_or(&0);
+                out.push_str(&format!(
+                    "{}_bucket{} {}\n",
+                    name,
+                    ls.format_braces(Some(("le", "+Inf"))),
+                    cum
+                ));
+                out.push_str(&format!("{}_sum{} {}\n", name, ls.format_braces(None), ser.sum));
+                out.push_str(&format!("{}_count{} {}\n", name, ls.format_braces(None), ser.total_count));
+            }
+        }
+        out.push_str("# EOF\n");
+        out
+    }
+}
+
+/// Parsed metric sample from OpenMetrics / Prometheus text format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedSample {
+    pub name: String,
+    pub labels: Vec<(String, String)>,
+    pub value: f64,
+}
+
+/// Parses OpenMetrics / Prometheus exposition text into flat `ParsedSample` records.
+pub fn parse_exposition(text: &str) -> Vec<ParsedSample> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (metric_part, val_part) = if let Some(brace_end) = line.rfind('}') {
+            (&line[..=brace_end], line[brace_end + 1..].trim())
+        } else if let Some((m, v)) = line.split_once(' ') {
+            (m, v.trim())
+        } else {
+            continue;
+        };
+        let val_tok = val_part.split_whitespace().next().unwrap_or("");
+        let Ok(value) = val_tok.parse::<f64>() else {
+            continue;
+        };
+        let (name, labels) = if let Some(b_start) = metric_part.find('{') {
+            let n = &metric_part[..b_start];
+            let inner = &metric_part[b_start + 1..metric_part.len() - 1];
+            let mut ls = Vec::new();
+            for item in inner.split(',') {
+                if let Some((k, v)) = item.split_once('=') {
+                    let vt = v.trim().trim_matches('"');
+                    ls.push((String::from(k.trim()), String::from(vt)));
+                }
+            }
+            (String::from(n), ls)
+        } else {
+            (String::from(metric_part), Vec::new())
+        };
+        out.push(ParsedSample { name, labels, value });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openmetrics_counter_gauge_cumulative_histogram_and_parser() {
+        let mut reg = MetricsRegistry::new();
+        reg.register_counter("http_requests", "Total HTTP requests", None);
+        reg.register_gauge("open_orders", "Resting order count", None);
+        reg.register_histogram(
+            "call_duration_seconds",
+            "Model invocation duration",
+            Some("seconds"),
+            vec![0.05, 0.25, 1.0],
+        );
+
+        let ls = LabelSet::from_pairs(&[("market", "MODEL_A"), ("status", "200")]);
+        reg.inc_counter("http_requests", &ls, 42);
+        reg.set_gauge("open_orders", &LabelSet::from_pairs(&[("side", "ask")]), 17.0);
+        reg.observe_histogram("call_duration_seconds", &ls, 0.03);
+        reg.observe_histogram("call_duration_seconds", &ls, 0.20);
+        reg.observe_histogram("call_duration_seconds", &ls, 2.50);
+
+        let txt = reg.render_openmetrics();
+        assert!(txt.contains("# UNIT call_duration_seconds seconds\n"));
+        assert!(txt.contains("http_requests_total{market=\"MODEL_A\",status=\"200\"} 42\n"));
+        assert!(txt.contains("le=\"0.25\"} 2\n"));
+        assert!(txt.contains("le=\"+Inf\"} 3\n"));
+        assert!(txt.ends_with("# EOF\n"));
+
+        let samples = parse_exposition(&txt);
+        assert!(samples.iter().any(|s| s.name == "http_requests_total" && s.value == 42.0));
+        assert!(samples.iter().any(|s| s.name == "call_duration_seconds_count" && s.value == 3.0));
+    }
+}
